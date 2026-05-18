@@ -1,0 +1,27 @@
+1. Con số thực tế: Từ 2 đến 4
+Đối với hầu hết các hệ thống TTS dựa trên GPU (như mô hình bạn đang dùng trên Modal), con số 2 hoặc 3 thường là điểm ngọt (sweet spot).
+
+Tại sao không phải là 1? Nếu chỉ dùng 1, khi câu 1 vừa xong, hệ thống mới bắt đầu gọi câu 2. Khoảng thời gian API xử lý câu 2 sẽ tạo ra một khoảng lặng (gap) khiến người nghe thấy hụt hẫng.
+Tại sao không phải là 10? Nếu gửi quá nhiều cùng lúc, GPU phía server API sẽ bị quá tải, dẫn đến mỗi request đều bị chậm lại. Điều này làm tăng thời gian chờ cho câu đầu tiên (TTFB - Time To First Byte).
+2. Nguyên tắc "Gối đầu" (Prefetching)
+Mục tiêu của MAX_CONCURRENT trong streaming là để luôn có sẵn audio của câu tiếp theo trước khi câu hiện tại phát hết.
+
+Nếu câu văn của bạn ngắn (ví dụ: các đoạn chat ngắn), bạn cần concurrent cao hơn (3-4) vì mỗi câu phát rất nhanh.
+Nếu câu văn dài (như đọc báo), concurrent = 2 là đủ vì bạn có nhiều thời gian để "chuẩn bị" cho câu sau.
+
+3. Công thức ước tính dựa trên Real-time Factor (RTF)
+RTF là tỷ lệ giữa (Thời gian xử lý) / (Thời gian phát âm thanh).
+
+Nếu RTF của API là 0.5 (xử lý 1 giây mất 0.5 giây), thì chỉ cần MAX_CONCURRENT = 2 là bạn đã xử lý nhanh gấp 4 lần tốc độ nói, cực kỳ an toàn.
+Nếu API chậm (RTF gần bằng 1 hoặc lớn hơn 1), bạn buộc phải tăng concurrent lên cao (4-5) để "huy động" nhiều worker xử lý song song các đoạn khác nhau của văn bản ngay từ đầu.
+4. Chiến lược tối ưu nhất (Hybrid)
+Thay vì dùng một con số cứng, các hệ thống lớn thường dùng chiến lược:
+
+Burst ban đầu: Gửi song song 2-3 câu đầu tiên thật nhanh để lấp đầy buffer của client.
+Duy trì: Sau đó giảm xuống xử lý từng câu một để tiết kiệm tài nguyên và tránh bị API rate limit.
+Khuyến nghị cho dự án của bạn:
+Với cấu trúc hiện tại và chạy trên Modal:
+
+Để MAX_CONCURRENT = 2: Đây là mức an toàn, đảm bảo câu 2 luôn được chuẩn bị khi câu 1 đang phát.
+Theo dõi Log: Nhìn vào log TTS API finished mà tôi vừa thêm. Nếu bạn thấy audio size của câu 1 nhỏ (phát nhanh) mà câu 2 vẫn chưa finished, lúc đó hãy tăng lên 3.
+Tóm lại: Luôn ưu tiên câu đầu tiên ra nhanh nhất (concurrent thấp) hơn là xử lý toàn bộ nhanh nhất (concurrent cao).

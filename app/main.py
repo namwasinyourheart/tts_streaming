@@ -4,32 +4,34 @@ import asyncio
 import json
 import numpy as np
 
-# Đảm bảo current directory có mặt trong sys.path trước TENO_PATH
-# để uvicorn import đúng app.main module
-CURRENT_DIR = "/home/nampv1/projects/tts/vnp_tts/tts_serving/tts_streaming"
-if CURRENT_DIR not in sys.path:
-    sys.path.insert(0, CURRENT_DIR)
+# Add project root to sys.path to allow absolute imports
+project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if project_root not in sys.path:
+    sys.path.insert(0, project_root)
+
+from app.splitter import split_text
+from app.tts_client import call_tts
+from app.audio_utils import chunk_audio
+from app.config import (
+    MAX_CONCURRENT, 
+    DEV_MODE, 
+    WS_HEARTBEAT_INTERVAL_SEC,
+    TENO_PATH,
+    TENO_CACHE_DIR
+)
 
 # Đảm bảo Teno path có mặt trong PYTHONPATH
-# TENO_PATH trỏ đến folder chứa package 'teno' (là folder text_verbalization)
-TENO_PATH = "/home/nampv1/projects/tts/vnp_tts/data_prep/text_verbalization"
 if TENO_PATH not in sys.path:
     sys.path.insert(1, TENO_PATH)
 
-from fastapi import FastAPI, WebSocket
+from fastapi import FastAPI, WebSocket, Request, Response
 from starlette.websockets import WebSocketDisconnect
 # Import dựa trên cấu trúc teno/teno/...
 from teno.teno.text_normalization.normalize import Normalizer
 
-from .splitter import split_text
-from .tts_client import call_tts
-from .audio_utils import chunk_audio
-from .config import MAX_CONCURRENT, DEV_MODE, WS_HEARTBEAT_INTERVAL_SEC
-
 app = FastAPI()
 
 # Khởi tạo normalizer
-TENO_CACHE_DIR = "/home/nampv1/projects/tts/vnp_tts/data_prep/text_verbalization/teno/teno/text_normalization/teno_cache"
 normalizer = Normalizer(
     input_case="cased",
     lang="vi",
@@ -86,15 +88,18 @@ async def tts_ws(ws: WebSocket):
 
     try:
         data = json.loads(text_payload)
-        if isinstance(data, dict) and "text" in data:
-            full_text = data["text"]
+        if isinstance(data, dict):
+            full_text = data.get("text", text_payload)
+            use_text_normalization = data.get("use_text_normalization", False)
+            stream_output = data.get("stream", True)
         else:
             full_text = text_payload
+            use_text_normalization = False
+            stream_output = True
     except json.JSONDecodeError:
         full_text = text_payload
-
-    except json.JSONDecodeError:
-        full_text = text_payload
+        use_text_normalization = False
+        stream_output = True
 
     chunks = [c for c in split_text(full_text) if c.strip()]
     if DEV_MODE:
@@ -108,14 +113,22 @@ async def tts_ws(ws: WebSocket):
     async def worker(i, chunk):
         async with semaphore:
             try:
-                # Normalize từng chunk để giảm latency khởi đầu
-                if DEV_MODE:
-                    print(f"DEBUG: Normalizing chunk {i}...")
-                norm_text = normalizer.normalize(chunk)
-                if DEV_MODE:
+                # Normalize từng chunk để giảm latency khởi đầu nếu được yêu cầu
+                if use_text_normalization:
+                    if DEV_MODE:
+                        print(f"DEBUG: Normalizing chunk {i}...")
+                    norm_text = normalizer.normalize(chunk)
+                else:
+                    norm_text = chunk
+
+                if DEV_MODE and use_text_normalization:
                     print(f"DEBUG: Normalized chunk {i}: {norm_text}")
 
-                audio = await call_tts(norm_text)
+                if DEV_MODE:
+                    print(f"DEBUG: Calling TTS API for chunk {i}...")
+                audio = await call_tts(norm_text, use_text_normalization=use_text_normalization)
+                if DEV_MODE:
+                    print(f"DEBUG: TTS API finished for chunk {i} (audio size: {audio.size})")
                 await output_queue.put((i, audio))
             except Exception as e:
                 print(f"Error processing chunk {i} ({chunk[:30]}...): {e}")
@@ -129,35 +142,69 @@ async def tts_ws(ws: WebSocket):
 
     next_idx = 0
     buffer = {}
+    all_audio_segments = {}
 
     # Chạy vòng lặp gửi cho đến khi gửi hết tất cả các chunk
+    all_audio_segments = {} # Dùng dict để lưu theo index đảm bảo thứ tự
+    start_time = asyncio.get_event_loop().time()
+    
     while next_idx < len(chunks):
+
         # Đợi kết quả từ bất kỳ worker nào
         i, audio = await output_queue.get()
         buffer[i] = audio
         if DEV_MODE:
             print(f"Received chunk {i}, buffered size: {len(buffer)}")
 
-        # Gửi các chunk theo đúng thứ tự nếu chúng đã sẵn sàng trong buffer
+        # Xử lý các chunk theo đúng thứ tự
         while next_idx in buffer:
             current_audio = buffer.pop(next_idx)
-            if current_audio.size > 0:
-                if DEV_MODE:
-                    print(f"Streaming chunk {next_idx} to client...")
-                try:
-                    for piece in chunk_audio(current_audio):
-                        await ws.send_bytes(piece)
-                except WebSocketDisconnect:
+            
+            if stream_output:
+                # Gửi ngay lập tức nếu là chế độ stream
+                if current_audio.size > 0:
                     if DEV_MODE:
-                        print("Client disconnected during streaming.")
-                    stop_hb.set()
-                    hb_task.cancel()
-                    return
+                        print(f"Streaming chunk {next_idx} to client...")
+                    try:
+                        for piece in chunk_audio(current_audio):
+                            await ws.send_bytes(piece)
+                    except WebSocketDisconnect:
+                        stop_hb.set()
+                        hb_task.cancel()
+                        return
             else:
-                if DEV_MODE:
-                    print(f"Chunk {next_idx} was empty (error), skipping...")
+                # Lưu lại để merge nếu không phải stream (theo đúng index)
+                if current_audio.size > 0:
+                    all_audio_segments[next_idx] = current_audio
             
             next_idx += 1
+
+    # Nếu không phải stream, merge và gửi một lần duy nhất
+    if not stream_output and all_audio_segments:
+        end_time = asyncio.get_event_loop().time()
+        time_taken = end_time - start_time
+        if DEV_MODE:
+            print(f"Merging {len(all_audio_segments)} chunks in correct order... (Total time taken: {time_taken:.2f}s)")
+        
+        # Sắp xếp lại all_audio_segments theo key để đảm bảo tuyệt đối thứ tự
+        sorted_indices = sorted(all_audio_segments.keys())
+        final_segments = [all_audio_segments[idx] for idx in sorted_indices]
+        final_audio = np.concatenate(final_segments)
+
+        # Lưu file để kiểm tra nếu ở chế độ DEV_MODE
+        if DEV_MODE:
+            import soundfile as sf
+            from datetime import datetime
+            os.makedirs("output", exist_ok=True)
+            filename = f"output/merged_{datetime.now().strftime('%Y%m%d_%H%M%S')}.wav"
+            sf.write(filename, final_audio, 24000)
+            print(f"DEBUG: Saved merged audio to {filename}")
+
+        try:
+            for piece in chunk_audio(final_audio):
+                await ws.send_bytes(piece)
+        except WebSocketDisconnect:
+            pass
 
     # Đợi tất cả worker hoàn tất hoàn toàn (dù đã gửi xong hết audio)
     if tasks:
@@ -167,6 +214,55 @@ async def tts_ws(ws: WebSocket):
 
     stop_hb.set()
     hb_task.cancel()
+
+
+@app.post("/tts_api")
+async def tts_api(request: Request):
+    data = await request.json()
+    full_text = data.get("text", "")
+    use_text_normalization = data.get("use_text_normalization", False)
+
+    chunks = [c for c in split_text(full_text) if c.strip()]
+    if not chunks:
+        return Response(content=b"", media_type="application/octet-stream")
+
+    semaphore = asyncio.Semaphore(MAX_CONCURRENT)
+    output_queue = asyncio.Queue()
+
+    async def worker(i, chunk):
+        async with semaphore:
+            try:
+                if use_text_normalization:
+                    norm_text = normalizer.normalize(chunk)
+                else:
+                    norm_text = chunk
+                audio = await call_tts(norm_text, use_text_normalization=use_text_normalization)
+                await output_queue.put((i, audio))
+            except Exception as e:
+                print(f"Error processing chunk {i}: {e}")
+                await output_queue.put((i, np.array([], dtype=np.float32)))
+
+    tasks = [asyncio.create_task(worker(i, c)) for i, c in enumerate(chunks)]
+    
+    all_audio_segments = {}
+    completed = 0
+    while completed < len(chunks):
+        i, audio = await output_queue.get()
+        if audio.size > 0:
+            all_audio_segments[i] = audio
+        completed += 1
+
+    if tasks:
+        await asyncio.wait(tasks)
+
+    if not all_audio_segments:
+        return Response(content=b"", media_type="application/octet-stream")
+
+    sorted_indices = sorted(all_audio_segments.keys())
+    final_segments = [all_audio_segments[idx] for idx in sorted_indices]
+    final_audio = np.concatenate(final_segments)
+
+    return Response(content=final_audio.tobytes(), media_type="application/octet-stream")
 
 
 # 👇 thêm đoạn này
