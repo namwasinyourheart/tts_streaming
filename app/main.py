@@ -2,6 +2,7 @@ import os
 import sys
 import asyncio
 import json
+import io
 import numpy as np
 
 # Add project root to sys.path to allow absolute imports
@@ -12,12 +13,17 @@ if project_root not in sys.path:
 from app.splitter import split_text
 from app.tts_client import call_tts
 from app.audio_utils import chunk_audio
+from app.export_audio import export_audio_bytes
 from app.config import (
     MAX_CONCURRENT, 
     DEV_MODE, 
     WS_HEARTBEAT_INTERVAL_SEC,
     TENO_PATH,
-    TENO_CACHE_DIR
+    TENO_CACHE_DIR,
+    SAMPLE_RATE,
+    VOICES,
+    REF_AUDIO_PATH,
+    REF_TEXT,
 )
 
 # Đảm bảo Teno path có mặt trong PYTHONPATH
@@ -25,9 +31,10 @@ if TENO_PATH not in sys.path:
     sys.path.insert(1, TENO_PATH)
 
 from fastapi import FastAPI, WebSocket, Request, Response
+import soundfile as sf
 from starlette.websockets import WebSocketDisconnect
 # Import dựa trên cấu trúc teno/teno/...
-from teno.teno.text_normalization.normalize import Normalizer
+from teno.text_normalization.normalize import Normalizer
 
 app = FastAPI()
 
@@ -39,8 +46,34 @@ normalizer = Normalizer(
     overwrite_cache=False
 )
 
+# Cache for loaded reference audio bytes
+_ref_audio_cache = {}
 
-@app.websocket("/tts")
+def get_ref_audio_bytes(voice_id: str = None) -> tuple[bytes, str]:
+    """Get ref audio bytes and ref text for a given voice_id"""
+    if voice_id:
+        if voice_id not in VOICES:
+            raise ValueError(f"Invalid voice_id: '{voice_id}'. Available voice_ids: {list(VOICES.keys())}")
+        voice_config = VOICES[voice_id]
+        ref_audio_path = voice_config["ref_audio_path"]
+        ref_text = voice_config["ref_text"]
+    else:
+        # Fallback to default
+        ref_audio_path = REF_AUDIO_PATH
+        ref_text = REF_TEXT
+        voice_id = "default"
+
+    # Cache the loaded audio
+    if voice_id not in _ref_audio_cache:
+        if DEV_MODE:
+            print(f"DEBUG: Loading ref audio for voice_id '{voice_id}': {ref_audio_path}")
+        with open(ref_audio_path, "rb") as f:
+            _ref_audio_cache[voice_id] = f.read()
+    
+    return _ref_audio_cache[voice_id], ref_text
+
+
+@app.websocket("/tts/ws")
 async def tts_ws(ws: WebSocket):
     await ws.accept()
 
@@ -92,14 +125,22 @@ async def tts_ws(ws: WebSocket):
             full_text = data.get("text", text_payload)
             use_text_normalization = data.get("use_text_normalization", False)
             stream_output = data.get("stream", True)
+            voice_id = data.get("voice_id")
         else:
             full_text = text_payload
             use_text_normalization = False
             stream_output = True
+            voice_id = None
     except json.JSONDecodeError:
         full_text = text_payload
         use_text_normalization = False
         stream_output = True
+        voice_id = None
+
+    # Get ref audio and ref text based on voice_id
+    ref_audio_bytes, ref_text = get_ref_audio_bytes(voice_id)
+    if DEV_MODE:
+        print(f"DEBUG: Using voice_id '{voice_id if voice_id else 'default'}'")
 
     chunks = [c for c in split_text(full_text) if c.strip()]
     if DEV_MODE:
@@ -126,7 +167,7 @@ async def tts_ws(ws: WebSocket):
 
                 if DEV_MODE:
                     print(f"DEBUG: Calling TTS API for chunk {i}...")
-                audio = await call_tts(norm_text, use_text_normalization=use_text_normalization)
+                audio = await call_tts(norm_text, ref_text=ref_text, ref_audio=ref_audio_bytes, use_text_normalization=use_text_normalization)
                 if DEV_MODE:
                     print(f"DEBUG: TTS API finished for chunk {i} (audio size: {audio.size})")
                 await output_queue.put((i, audio))
@@ -216,13 +257,24 @@ async def tts_ws(ws: WebSocket):
     hb_task.cancel()
 
 
-@app.post("/tts_api")
-async def tts_api(request: Request):
+@app.post("/tts")
+async def tts_http(request: Request):
     data = await request.json()
     full_text = data.get("text", "")
     use_text_normalization = data.get("use_text_normalization", False)
+    audio_settings = data.get("audio_settings")  # optional dict: container, codec, sample_rate, channels, bitrate
+    voice_id = data.get("voice_id")  # optional voice_id
+
+    # Get ref audio and ref text based on voice_id
+    ref_audio_bytes, ref_text = get_ref_audio_bytes(voice_id)
+    if DEV_MODE:
+        print(f"DEBUG: Using voice_id '{voice_id if voice_id else 'default'}'")
 
     chunks = [c for c in split_text(full_text) if c.strip()]
+    if DEV_MODE:
+        print(f"DEBUG: Text split into {len(chunks)} chunks (pre-normalization).")
+        for idx, c in enumerate(chunks):
+            print(f"  Chunk {idx}: {c}")
     if not chunks:
         return Response(content=b"", media_type="application/octet-stream")
 
@@ -233,10 +285,20 @@ async def tts_api(request: Request):
         async with semaphore:
             try:
                 if use_text_normalization:
+                    if DEV_MODE:
+                        print(f"DEBUG: Normalizing chunk {i}...")
                     norm_text = normalizer.normalize(chunk)
                 else:
                     norm_text = chunk
-                audio = await call_tts(norm_text, use_text_normalization=use_text_normalization)
+
+                if DEV_MODE and use_text_normalization:
+                    print(f"DEBUG: Normalized chunk {i}: {norm_text}")
+
+                if DEV_MODE:
+                    print(f"DEBUG: Calling TTS API for chunk {i}...")
+                audio = await call_tts(norm_text, ref_text=ref_text, ref_audio=ref_audio_bytes, use_text_normalization=use_text_normalization)
+                if DEV_MODE:
+                    print(f"DEBUG: TTS API finished for chunk {i} (audio size: {audio.size})")
                 await output_queue.put((i, audio))
             except Exception as e:
                 print(f"Error processing chunk {i}: {e}")
@@ -262,6 +324,34 @@ async def tts_api(request: Request):
     final_segments = [all_audio_segments[idx] for idx in sorted_indices]
     final_audio = np.concatenate(final_segments)
 
+    # If caller provides audio_settings, encode using ffmpeg via export_audio_bytes
+    if isinstance(audio_settings, dict) and audio_settings:
+        # First, write the float32 numpy audio to a WAV container so ffmpeg can detect input reliably
+        buf = io.BytesIO()
+        # Use service SAMPLE_RATE as the source sample rate
+        sf.write(buf, final_audio, SAMPLE_RATE, format="WAV")
+        wav_bytes = buf.getvalue()
+
+        try:
+            out_bytes = export_audio_bytes(wav_bytes, input_format="wav", audio_settings=audio_settings)
+        except Exception as e:
+            # Fallback to raw bytes if export fails
+            if DEV_MODE:
+                print(f"export_audio_bytes failed: {e}")
+            return Response(content=final_audio.tobytes(), media_type="application/octet-stream")
+
+        # Determine media type by container
+        container = audio_settings.get("container")
+        if container == "mp3":
+            media_type = "audio/mpeg"
+        elif container == "wav":
+            media_type = "audio/wav"
+        else:
+            media_type = "application/octet-stream"
+
+        return Response(content=out_bytes, media_type=media_type)
+
+    # Backward compatible: return raw float32 bytes
     return Response(content=final_audio.tobytes(), media_type="application/octet-stream")
 
 

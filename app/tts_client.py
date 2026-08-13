@@ -4,20 +4,20 @@ import soundfile as sf
 import numpy as np
 from .config import TTS_API_URL, REF_TEXT, REF_AUDIO_PATH
 
-# load ref audio 1 lần
-print(f"DEBUG: Loading REF_AUDIO_PATH: {REF_AUDIO_PATH}")
-print(f"DEBUG: Using REF_TEXT: {REF_TEXT}")
+# load ref audio 1 lần (default)
+print(f"DEBUG: Loading default REF_AUDIO_PATH: {REF_AUDIO_PATH}")
+print(f"DEBUG: Using default REF_TEXT: {REF_TEXT}")
 with open(REF_AUDIO_PATH, "rb") as f:
-    REF_AUDIO = f.read()
+    DEFAULT_REF_AUDIO = f.read()
 
 
-async def call_tts(text: str, ref_text: str = REF_TEXT, use_text_normalization: bool = False) -> np.ndarray:
+async def call_tts(text: str, ref_text: str = REF_TEXT, ref_audio: bytes = DEFAULT_REF_AUDIO, use_text_normalization: bool = False) -> np.ndarray:
     async with httpx.AsyncClient(timeout=60.0) as client:
         files = {
             "text": (None, text, "application/json"),
             "language": (None, "vi", "application/json"),
             "speed": (None, "1", "application/json"),
-            "ref_audio": ("ref.mp3", REF_AUDIO, "audio/mpeg"),
+            "ref_audio": ("ref.mp3", ref_audio, "audio/mpeg"),
             "text_normalization": (None, str(use_text_normalization).lower(), "application/json"),
         }
 
