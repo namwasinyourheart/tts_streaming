@@ -82,7 +82,7 @@ def get_ref_audio_bytes(voice_id: str = None) -> tuple[bytes, str]:
     return _ref_audio_cache[voice_id], ref_text
 
 
-async def split_text_async(text: str, cfg: Settings) -> list:
+async def split_text_async(text: str, cfg: Settings) -> tuple[list, str]:
     """Split text into chunks.
 
     Layer 1: call sentence segmentation API (handles abbreviations like
@@ -93,7 +93,7 @@ async def split_text_async(text: str, cfg: Settings) -> list:
     Falls back to the fully local regex pipeline if the API is unavailable.
     """
     if cfg.no_split:
-        return [" ".join(text.split())] if text.strip() else []
+        return ([" ".join(text.split())] if text.strip() else []), "none"
     try:
         async with httpx.AsyncClient(timeout=SENT_SPLIT_API_TIMEOUT) as client:
             resp = await client.post(
@@ -103,12 +103,12 @@ async def split_text_async(text: str, cfg: Settings) -> list:
             resp.raise_for_status()
             sentences = resp.json().get("chunks") or []
         if sentences:
-            return [c for c in pack_units(sentences, cfg.chunk_len, cfg.ideal_len, first_len=cfg.first_chunk_len, min_len=cfg.min_chunk_len) if c.strip()]
+            return [c for c in pack_units(sentences, cfg.chunk_len, cfg.ideal_len, first_len=cfg.first_chunk_len, min_len=cfg.min_chunk_len) if c.strip()], "sat"
     except Exception as e:
         if DEV_MODE:
             print(f"SENT_SPLIT_API failed, falling back to local regex: {e}")
 
-    return [c for c in split_text(text, cfg.chunk_len, cfg.ideal_len, first_len=cfg.first_chunk_len, min_len=cfg.min_chunk_len) if c.strip()]
+    return [c for c in split_text(text, cfg.chunk_len, cfg.ideal_len, first_len=cfg.first_chunk_len, min_len=cfg.min_chunk_len) if c.strip()], "regex"
 
 
 async def finish_chunk(matcher, audio, text, cfg):
@@ -238,7 +238,8 @@ async def tts_ws(ws: WebSocket):
     if DEV_MODE:
         print(f"DEBUG: Using voice_id '{voice_id if voice_id else 'default'}'")
 
-    chunks = await split_text_async(full_text, cfg)
+    chunks, splitter = await split_text_async(full_text, cfg)
+    await ws.send_json({"type": "info", "splitter": splitter})
     if DEV_MODE:
         print(f"DEBUG: Text split into {len(chunks)} chunks (pre-normalization).")
         for idx, c in enumerate(chunks):
@@ -436,7 +437,7 @@ async def tts_http(request: Request):
     if DEV_MODE:
         print(f"DEBUG: Using voice_id '{voice_id if voice_id else 'default'}'")
 
-    chunks = await split_text_async(full_text, cfg)
+    chunks, _ = await split_text_async(full_text, cfg)
     if DEV_MODE:
         print(f"DEBUG: Text split into {len(chunks)} chunks (pre-normalization).")
         for idx, c in enumerate(chunks):

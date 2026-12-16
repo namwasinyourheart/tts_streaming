@@ -114,7 +114,7 @@ async def tts_stream(ws_url: str, text: str, voice_id: str,
                     if data.get("type") == "annotation":
                         annotation = data["text"]
                         continue
-                    if data.get("type") == "chunk":
+                    if data.get("type") in ("chunk", "info"):
                         continue
                     if data.get("error") and "chunk" in data:  # 1 chunk lỗi: cảnh báo, không dừng
                         print(f"[warn] {data['error']}")
