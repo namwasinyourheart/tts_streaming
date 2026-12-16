@@ -12,6 +12,7 @@ ZEROTTS_VOICES = ["", "baotrang", "giahuy", "hamy", "huuduc", "kimoanh", "maichi
 @dataclass
 class Settings:
     no_split: bool = False
+    group_sentences: bool = C.ENABLE_SENTENCE_GROUPING
     chunk_len: int = C.CHUNK_TEXT_LEN
     first_chunk_len: int = C.FIRST_CHUNK_LEN
     min_chunk_len: int = C.MIN_CHUNK_LEN
@@ -68,6 +69,7 @@ class Settings:
 # tên: (nhãn, nhóm, kiểu, lo/choices, hi, ghi chú)
 SPEC = {
     "no_split": ("Không chia chunk (gọi 1 lần cho cả văn bản)", "Chia chunk", "bool", None, None, "Giọng đồng nhất, không có chỗ ghép; nhưng phải chờ sinh xong cả đoạn mới có tiếng"),
+    "group_sentences": ("Gom các câu liền kề vào cùng chunk", "Chia chunk", "bool", None, None, "Bật: gom câu ngắn cho ít chỗ ghép. Tắt: mỗi câu một chunk, chỗ ghép luôn là hết câu"),
     "chunk_len": ("Độ dài chunk tối đa (ký tự)", "Chia chunk", "int", 40, 300, "Dài = ít chỗ ghép nhưng chờ lâu hơn"),
     "first_chunk_len": ("Chunk đầu ngắn (ký tự, 0 = tắt)", "Chia chunk", "int", 0, 150, "Tách chunk đầu để ra tiếng sớm; thêm 1 chỗ ghép"),
     "min_chunk_len": ("Gộp chunk ngắn hơn (ký tự)", "Chia chunk", "int", 0, 60, "Chunk quá ngắn thường cao giọng bất thường"),
