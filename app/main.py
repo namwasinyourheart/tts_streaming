@@ -103,12 +103,12 @@ async def split_text_async(text: str, cfg: Settings) -> tuple[list, str]:
             resp.raise_for_status()
             sentences = resp.json().get("chunks") or []
         if sentences:
-            return [c for c in pack_units(sentences, cfg.chunk_len, cfg.ideal_len, first_len=cfg.first_chunk_len, min_len=cfg.min_chunk_len) if c.strip()], "sat"
+            return [c for c in pack_units(sentences, cfg.chunk_len, cfg.ideal_len, cfg.group_sentences, first_len=cfg.first_chunk_len, min_len=cfg.min_chunk_len) if c.strip()], "sat"
     except Exception as e:
         if DEV_MODE:
             print(f"SENT_SPLIT_API failed, falling back to local regex: {e}")
 
-    return [c for c in split_text(text, cfg.chunk_len, cfg.ideal_len, first_len=cfg.first_chunk_len, min_len=cfg.min_chunk_len) if c.strip()], "regex"
+    return [c for c in split_text(text, cfg.chunk_len, cfg.ideal_len, cfg.group_sentences, first_len=cfg.first_chunk_len, min_len=cfg.min_chunk_len) if c.strip()], "regex"
 
 
 async def finish_chunk(matcher, audio, text, cfg):
