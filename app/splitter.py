@@ -7,25 +7,68 @@ _COMMA_SPLIT_RE = re.compile(r"(?<=[,;:])\s+")
 _COLON_SPLIT_RE = re.compile(r"(?<=:)\s+")
 
 
-def _wrap_words(text: str, max_len: int, chunks: list):
-    """Cắt theo từ thành n phần đều nhau (không để lại đuôi vài ký tự như greedy)."""
+# Từ thường mở đầu một cụm mới: ưu tiên cắt chunk ngay trước chúng
+_BREAK_BEFORE = {"và", "với", "nhằm", "để", "cho", "của", "trong", "tại", "khi", "nhưng", "nên", "do", "bởi",
+                 "nếu", "đồng", "cũng", "theo", "từ", "đến", "sau", "về", "trên", "dưới", "bằng", "mà", "hoặc", "hay"}
+
+try:
+    from pyvi import ViTokenizer
+except ImportError:  # shortcut: không có pyvi thì cắt theo âm tiết như cũ, cài pyvi để không cắt giữa từ ghép
+    ViTokenizer = None
+
+
+def _word_units(text: str) -> list:
+    """Tách theo khoảng trắng, nhưng dính lại các âm tiết thuộc cùng từ ghép (tăng trưởng, kế hoạch...)."""
     words = text.split()
-    n = max(1, ceil(len(text) / max_len))
-    target = len(text) / n
-    cur = ""
+    if ViTokenizer is None or len(words) < 2:
+        return words
+    # dãy (âm tiết, dính với âm tiết trước?) từ pyvi
+    syl = []
+    for tok in ViTokenizer.tokenize(text).split():
+        for k, part in enumerate(tok.split("_")):
+            syl.append((part, k > 0))
+    units, i = [], 0
     for w in words:
-        if not cur:
-            cur = w
-            continue
-        joined = len(cur) + 1 + len(w)
-        # sang chunk mới khi vượt max, hoặc khi thêm từ làm lệch target xa hơn dừng lại
-        if joined > max_len or (len(cur) >= target * 0.85 and joined - target > target - len(cur)):
-            chunks.append(cur)
-            cur = w
+        acc, first, j = "", None, i
+        while j < len(syl) and len(acc) < len(w):
+            acc += syl[j][0]
+            first = syl[j][1] if first is None else first
+            j += 1
+        if acc != w:  # lệch với pyvi: bỏ qua gộp từ ghép cho cả câu
+            return words
+        i = j
+        if first and units:
+            units[-1] += " " + w
         else:
-            cur += " " + w
-    if cur:
-        chunks.append(cur)
+            units.append(w)
+    return units
+
+
+def _wrap_words(text: str, max_len: int, chunks: list):
+    """Cắt thành n phần đều nhau, không cắt giữa từ ghép, ưu tiên cắt trước giới từ/liên từ."""
+    units = _word_units(text)
+    ln = lambda a, b: len(" ".join(units[a:b]))
+    s, i = 0, 1
+    while i < len(units):
+        rest = ln(s, len(units))  # mỗi lần bắt đầu chunk mới tính lại mục tiêu cho phần còn lại
+        target = rest / max(1, ceil(rest / max_len))
+        cur = ln(s, i)
+        joined = cur + 1 + len(units[i])
+        if joined > max_len or (cur >= target * 0.85 and joined - target > target - cur):
+            j = i  # lùi tối đa 6 đơn vị để cắt trước giới từ/liên từ, miễn chunk còn đủ dài
+            for k in range(i, max(s + 1, i - 6), -1):
+                if ln(s, k) < target * 0.6:
+                    break
+                u = units[k].split()[0].lower()
+                if u in _BREAK_BEFORE or (u == "so" and units[k].lower() in ("so với", "so")):
+                    j = k
+                    break
+            chunks.append(" ".join(units[s:j]))
+            s, i = j, j + 1
+        else:
+            i += 1
+    if s < len(units):
+        chunks.append(" ".join(units[s:]))
 
 
 def _merge_short(chunks: list, max_len: int, min_len: int) -> list:
