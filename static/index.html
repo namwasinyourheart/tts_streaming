@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="vi"><head><meta charset="utf-8"><title>TTS Streaming</title>
+<style>
+body{font:15px system-ui;max-width:900px;margin:24px auto;padding:0 12px}
+textarea{width:100%;height:150px;box-sizing:border-box}
+.row{margin:10px 0;display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+button{padding:8px 18px}
+table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:5px 9px;text-align:left;vertical-align:top}
+#m th{width:48%;background:#f5f5f5;font-weight:500}
+#st{color:#555}.bad{color:#c00}
+#tl{position:relative;display:flex;height:34px;border:1px solid #888;margin:6px 0 2px;background:#fafafa}
+#tl .seg{box-sizing:border-box;overflow:hidden;font-size:11px;padding:2px 3px;color:#444;border-right:2px solid;cursor:pointer;white-space:nowrap}
+#tl .seg:nth-child(odd){background:#e8f0fe}#tl .seg:nth-child(even){background:#fef3e0}
+#tl .seg.k-end{border-right-color:#2a9d3a}      /* hết câu: ghép tự nhiên */
+#tl .seg.k-soft{border-right-color:#e08a00}     /* giữa câu, sau dấu phẩy */
+#tl .seg.k-none{border-right-color:#d00}        /* giữa cụm: dễ nghe thấy nhất */
+#tl .seg.k-last{border-right-color:transparent}
+#tl .seg.fail{background:#fcc !important}
+#ph{position:absolute;top:-3px;bottom:-3px;width:2px;background:#000;pointer-events:none;left:0}
+.leg span{display:inline-block;width:12px;height:12px;vertical-align:middle;margin:0 4px 0 12px;border-right:3px solid}
+#chunks tr.cur{background:#fff6c2}
+#chunks td.j-end{color:#2a9d3a}#chunks td.j-soft{color:#e08a00}#chunks td.j-none{color:#d00;font-weight:600}
+#cfg{margin:10px 0}#cfg .grp{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:8px 16px;margin:6px 0 12px}
+#cfg label{display:flex;flex-direction:column;font-size:13px}#cfg input[type=number],#cfg select{padding:3px}
+#cfg label.chg>span{color:#b35c00;font-weight:600}#cfg small{color:#777}
+pre{background:#f5f5f5;padding:8px;overflow:auto;max-height:260px;font-size:12px}
+</style></head><body>
+<h2>Vietnamese TTS — Streaming</h2>
+<textarea id="text">Tổng công ty Bưu điện Việt Nam là doanh nghiệp nhà nước hoạt động trong lĩnh vực bưu chính - chuyển phát. Ngày 14/03/2026, Bưu chính Áo phát hành tem về chim choi choi phương Bắc.</textarea>
+<div class="row">
+ <label>Model <select id="backend"></select></label>
+ <label id="voicel">Voice <select id="voice"></select></label>
+ <label><input type="checkbox" id="tn" checked> Text normalization</label>
+ <button id="go">Đọc</button><button id="stop" disabled>Dừng</button>
+ <span id="st"></span>
+</div>
+<details id="cfg"><summary><b>Cài đặt</b> <span id="cfgn" style="color:#b35c00"></span></summary>
+ <div id="cfgbody"></div><button id="cfgreset" type="button">Khôi phục mặc định</button>
+ <small>Tham số được gửi kèm mỗi lần "Đọc" và ghi vào file chú thích .txt. Ô tô cam = khác mặc định.</small></details>
+<table id="m"></table>
+
+<h3>Chỗ ghép giữa các chunk</h3>
+<div class="leg">Màu vạch cuối mỗi đoạn:<span style="border-color:#2a9d3a"></span>hết câu
+ <span style="border-color:#e08a00"></span>giữa câu (sau dấu phẩy)<span style="border-color:#d00"></span>giữa cụm (dễ nghe nhất) — bấm vào đoạn để nghe lại quanh chỗ ghép</div>
+<div id="tl"><div id="ph"></div></div>
+<table><thead><tr><th>#</th><th>Thời gian</th><th>Nghỉ</th><th>Ghép với chunk sau</th><th>Cao độ</th><th>Văn bản</th></tr></thead><tbody id="chunks"></tbody></table>
+
+<p><audio id="dl" controls style="width:100%;display:none"></audio></p>
+<p id="files" style="display:none">Tải về: <a id="aw" download>wav</a> · <a id="at" download>chú thích .txt</a>
+ <details><summary>Xem chú thích</summary><pre id="ann"></pre></details></p>
+<script>
+const $=id=>document.getElementById(id), SR=24000;
+const WS_URL=(location.protocol==="https:"?"wss://":"ws://")+location.host+"/tts/ws";
+const KIND={end:"hết câu",soft:"giữa câu (dấu phẩy)",none:"giữa cụm"};
+let CFG={defaults:{},spec:{}},ws,ctx,run=false,metas=[],playStart=null,stallShift=0,raf=0,M;
+const fmt=(v,u="s")=>v==null?"—":(v.toFixed(2)+" "+u);
+
+function cfgValues(){ // chỉ các giá trị khác mặc định
+ const o={};
+ for(const [k,sp] of Object.entries(CFG.spec)){
+  const el=$("c_"+k); if(!el)continue;
+  let v= sp.kind==="bool"?el.checked : sp.kind==="choice"?el.value : el.value===""?null:Number(el.value);
+  if(v!==null&&v!==CFG.defaults[k]) o[k]=v;
+ }
+ return o;
+}
+function cfgMark(){ let n=0;
+ for(const k of Object.keys(CFG.spec)){ const el=$("c_"+k); if(!el)continue;
+  const sp=CFG.spec[k], v= sp.kind==="bool"?el.checked : sp.kind==="choice"?el.value : Number(el.value);
+  const ch=v!==CFG.defaults[k]; el.closest("label").classList.toggle("chg",ch); n+=ch; }
+ $("cfgn").textContent=n?"("+n+" tham số đã đổi)":"";
+ localStorage.setItem("tts_cfg",JSON.stringify(cfgValues()));
+}
+function cfgSet(vals){
+ for(const [k,sp] of Object.entries(CFG.spec)){ const el=$("c_"+k); if(!el)continue;
+  const v=k in vals?vals[k]:CFG.defaults[k];
+  if(sp.kind==="bool")el.checked=!!v; else el.value=v; }
+ cfgMark();
+}
+function backendUI(){
+ const b=$("backend").value, vs=CFG.voices[b]||[];
+ $("voice").innerHTML=vs.map(v=>`<option>${v}</option>`).join("");
+ if(b===CFG.backend&&vs.includes(CFG.defaults.zerotts_voice))$("voice").value=CFG.defaults.zerotts_voice;
+ $("voicel").style.display=vs.length?"":"none";
+}
+async function cfgInit(){
+ CFG=await (await fetch("/settings")).json();
+ $("backend").innerHTML=CFG.spec.backend.choices.map(c=>`<option>${c}</option>`).join("");
+ $("backend").value=CFG.backend; $("backend").onchange=backendUI; backendUI();
+ const groups={};
+ for(const [k,sp] of Object.entries(CFG.spec)){
+  if(k==="zerotts_voice"||k==="backend")continue;    // có ô riêng phía trên
+    // chọn giọng ở ô Voice phía trên
+  const input= sp.kind==="bool"?`<input type="checkbox" id="c_${k}">`
+   : sp.kind==="choice"?`<select id="c_${k}">${sp.choices.map(c=>`<option value="${c}">${c||"(tự chọn)"}</option>`).join("")}</select>`
+   : `<input type="number" id="c_${k}" min="${sp.min}" max="${sp.max}" step="${sp.kind==="int"?1:0.05}">`;
+  (groups[sp.group]??=[]).push(`<label title="${sp.help}"><span>${sp.label}</span>${input}<small>${sp.help}</small></label>`);
+ }
+ $("cfgbody").innerHTML=Object.entries(groups).map(([g,h])=>`<h4 style="margin:8px 0 2px">${g}</h4><div class="grp">${h.join("")}</div>`).join("");
+ let saved={}; try{saved=JSON.parse(localStorage.getItem("tts_cfg")||"{}")}catch{}
+ cfgSet(Object.fromEntries(Object.entries(saved).filter(([k])=>k in CFG.spec)));
+ $("cfgbody").addEventListener("input",cfgMark);
+ $("cfgreset").onclick=()=>{cfgSet({});};
+}
+function render(m){
+ const rows=[
+  ["TTFA — gửi → byte audio đầu tiên",fmt(m.ttfa)],
+  ["TTLA — gửi → byte audio cuối cùng",fmt(m.ttla)],
+  ["Độ dài audio",fmt(m.dur)],
+  ["RTF = (TTLA − TTFA) / độ dài audio (≤1 mới phát mượt)",m.dur&&m.ttla!=null&&m.ttfa!=null?((m.ttla-m.ttfa)/m.dur).toFixed(2):"—"],
+  ["Kết thúc phát dự kiến (từ lúc gửi)",fmt(m.endPlay)],
+  ["Số lần ngắt quãng (underrun)",m.stalls+" ("+fmt(m.stallTime)+")"],
+  ["Khoảng cách frame lớn nhất",fmt(m.maxGap)],
+  ["Số frame / kích thước",m.frames+" / "+(m.bytes/1024).toFixed(0)+" KB"],
+ ];
+ $("m").innerHTML=rows.map(r=>`<tr><th>${r[0]}</th><td>${r[1]}</td></tr>`).join("");
+}
+const esc=s=>s.replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
+const pitchTxt=p=>!p?"—":"reg "+p.reg_st.toFixed(1)+"st"+(p.join_st==null?"":", khớp "+p.join_st.toFixed(1)+"st");
+
+function drawChunks(){
+ const total=metas.reduce((a,c)=>a+c.dur_s,0)||1;
+ $("tl").querySelectorAll(".seg").forEach(e=>e.remove());
+ metas.forEach((c,i)=>{
+  const d=document.createElement("div"), last=i===metas.length-1;
+  d.className="seg k-"+(last?"last":c.kind)+(c.failed?" fail":"");
+  d.style.width=(c.dur_s/total*100)+"%"; d.title=c.text; d.textContent=c.index;
+  d.onclick=()=>seek(last?c.start_s:c.start_s+c.dur_s-1.5);   // nghe 1.5s trước chỗ ghép
+  $("tl").insertBefore(d,$("ph"));
+ });
+ $("chunks").innerHTML=metas.map((c,i)=>{const last=i===metas.length-1;
+  return `<tr id="r${i}"><td>${c.index}</td><td>${c.start_s.toFixed(2)}–${(c.start_s+c.dur_s).toFixed(2)}s</td>`+
+  `<td>${last?"—":c.pause_ms+" ms"}</td><td class="j-${c.kind}">${last?"(cuối)":KIND[c.kind]}</td>`+
+  `<td>${pitchTxt(c.pitch)}</td><td>${esc(c.text)}${c.failed?' <b class="bad">[LỖI, mất đoạn này]</b>':""}</td></tr>`;}).join("");
+}
+function seek(t){ const a=$("dl"); if(a.style.display==="none")return; a.currentTime=Math.max(0,t); a.play(); }
+
+function tickPlayhead(){
+ let pos=null;
+ const a=$("dl");
+ if(a.style.display!=="none"&&!a.paused) pos=a.currentTime;
+ else if(run&&ctx&&playStart!=null) pos=ctx.currentTime-playStart-stallShift;
+ if(pos!=null&&metas.length){
+  const total=metas.reduce((x,c)=>x+c.dur_s,0)||1;
+  $("ph").style.left=Math.min(100,pos/total*100)+"%";
+  metas.forEach((c,i)=>$("r"+i)&&$("r"+i).classList.toggle("cur",pos>=c.start_s&&pos<c.start_s+c.dur_s));
+ }
+ raf=requestAnimationFrame(tickPlayhead);
+}
+
+function start(){
+ if(run)return; run=true; metas=[]; playStart=null; stallShift=0; drawChunks();
+ $("go").disabled=true;$("stop").disabled=false;$("dl").style.display="none";$("files").style.display="none";$("st").textContent="đang kết nối...";
+ ctx=new AudioContext({sampleRate:SR});   // phải tạo trong click handler để được phép phát
+ const m=M={ttfa:null,ttla:null,dur:0,endPlay:null,stalls:0,stallTime:0,maxGap:0,frames:0,bytes:0};
+ const all=[]; let t0,last=null,next=0,tick,annotation="";
+ render(m); cancelAnimationFrame(raf); tickPlayhead();
+ ws=new WebSocket(WS_URL); ws.binaryType="arraybuffer";
+ ws.onopen=()=>{t0=performance.now();
+  ws.send(JSON.stringify({text:$("text").value,voice_id:$("voice").value,use_text_normalization:$("tn").checked,stream:true,settings:{...cfgValues(),backend:$("backend").value}}));
+  $("st").textContent="đã gửi, chờ audio...";
+  tick=setInterval(()=>{ if(t0)$("st").textContent=(m.ttfa==null?"chờ audio ":"đang stream ")+((performance.now()-t0)/1000).toFixed(1)+"s"; },200);};
+ ws.onmessage=e=>{
+  if(typeof e.data==="string"){
+   let j; try{j=JSON.parse(e.data)}catch{ $("st").innerHTML='<span class="bad">'+esc(e.data)+'</span>';return; }
+   if(j.type==="chunk"){ metas.push(j); drawChunks(); }
+   else if(j.type==="annotation"){ annotation=j.text; }
+   else if(j.error){ $("st").innerHTML='<span class="bad">Lỗi: '+esc(j.error)+'</span>'; }
+   return;
+  }
+  if(!e.data.byteLength)return;          // heartbeat
+  const now=performance.now(), t=(now-t0)/1000, f=new Float32Array(e.data);
+  if(m.ttfa==null)m.ttfa=t; else m.maxGap=Math.max(m.maxGap,t-last);
+  last=t; m.ttla=t; m.frames++; m.bytes+=e.data.byteLength; m.dur+=f.length/SR; all.push(f);
+  // phát ngay: xếp frame nối tiếp frame trước trên timeline của AudioContext
+  const b=ctx.createBuffer(1,f.length,SR); b.copyToChannel(f,0);
+  const s=ctx.createBufferSource(); s.buffer=b; s.connect(ctx.destination);
+  const cur=ctx.currentTime;
+  if(next===0){ next=cur+0.05; playStart=next; }
+  else if(next<cur){m.stalls++;m.stallTime+=cur-next;stallShift+=cur-next;next=cur+0.02;}  // hết dữ liệu để phát
+  s.start(next); next+=f.length/SR;
+  m.endPlay=t+(next-cur);
+  render(m);
+ };
+ const done=()=>{ if(!run)return; run=false; clearInterval(tick);
+  $("go").disabled=false;$("stop").disabled=true;
+  if(!/Lỗi/.test($("st").textContent))$("st").textContent="hoàn tất";
+  render(m);
+  if(all.length){
+   const base="tts_"+new Date().toISOString().replace(/[-:T]/g,"").slice(0,14), url=URL.createObjectURL(wav(all));
+   $("dl").src=url; $("dl").style.display="block";
+   $("aw").href=url; $("aw").download=base+".wav"; $("aw").textContent=base+".wav";
+   const txt="# wav: "+base+".wav\n"+annotation;
+   $("at").href=URL.createObjectURL(new Blob([txt],{type:"text/plain;charset=utf-8"})); $("at").download=base+".txt"; $("at").textContent=base+".txt";
+   $("ann").textContent=annotation; $("files").style.display="block";
+  } };
+ ws.onclose=done; ws.onerror=()=>{$("st").innerHTML='<span class="bad">Lỗi kết nối</span>';};
+}
+function stop(){ if(ws)ws.close(); if(ctx)ctx.close(); }
+function wav(chunks){ // float32 → WAV 16-bit để nghe lại/tải về
+ const n=chunks.reduce((a,c)=>a+c.length,0), buf=new DataView(new ArrayBuffer(44+n*2));
+ const w=(o,s)=>[...s].forEach((c,i)=>buf.setUint8(o+i,c.charCodeAt(0)));
+ w(0,"RIFF");buf.setUint32(4,36+n*2,true);w(8,"WAVEfmt ");buf.setUint32(16,16,true);buf.setUint16(20,1,true);
+ buf.setUint16(22,1,true);buf.setUint32(24,SR,true);buf.setUint32(28,SR*2,true);buf.setUint16(32,2,true);buf.setUint16(34,16,true);
+ w(36,"data");buf.setUint32(40,n*2,true);
+ let o=44; for(const c of chunks)for(const x of c){buf.setInt16(o,Math.max(-1,Math.min(1,x))*32767,true);o+=2;}
+ return new Blob([buf],{type:"audio/wav"});
+}
+cfgInit();
+$("go").onclick=start; $("stop").onclick=stop; render({ttfa:null,ttla:null,dur:0,stalls:0,stallTime:0,maxGap:0,frames:0,bytes:0});
+</script></body></html>
